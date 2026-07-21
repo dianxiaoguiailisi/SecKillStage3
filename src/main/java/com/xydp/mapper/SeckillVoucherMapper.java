@@ -12,5 +12,4 @@ import com.xydp.entity.SeckillVoucher;
  * @since 2022-01-04
  */
 public interface SeckillVoucherMapper extends BaseMapper<SeckillVoucher> {
-
 }

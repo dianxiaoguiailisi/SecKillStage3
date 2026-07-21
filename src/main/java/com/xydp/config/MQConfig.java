@@ -7,6 +7,8 @@ import org.springframework.amqp.support.converter.MessageConverter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import javax.annotation.Resource;
+
 /**
  * 消息队列配置类：
  * <p>
@@ -33,24 +35,78 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class MQConfig {
 
+    @Resource
+    private SeckillShardingProperties seckillShardingProperties;
+
     @Bean
     public MessageConverter messageConverter() {
         return new Jackson2JsonMessageConverter();
     }
 
     @Bean
-    public Queue seckillQueue() {
-        return QueueBuilder.durable(MQConstants.SECKILL_QUEUE).build();
+    public Queue seckillStage3OrderQueue() {
+        // 主队列消费失败后通过 dead-letter 投递到带 TTL 的重试队列。
+        return QueueBuilder.durable(MQConstants.SECKILL_STAGE3_ORDER_QUEUE)
+                .deadLetterExchange(MQConstants.SECKILL_STAGE3_ORDER_RETRY_EXCHANGE)
+                .deadLetterRoutingKey(MQConstants.SECKILL_STAGE3_ORDER_RETRY_ROUTING_KEY)
+                .build();
     }
 
     @Bean
-    public Exchange seckillExchange() {
-        return ExchangeBuilder.directExchange(MQConstants.SECKILL_EXCHANGE).durable(true).build();
+    public Queue seckillStage3OrderRetryQueue() {
+        // 消息在此等待 TTL 到期，然后再死信回主交换机，形成延时重试闭环。
+        return QueueBuilder.durable(MQConstants.SECKILL_STAGE3_ORDER_RETRY_QUEUE)
+                .ttl((int) Math.max(100L, seckillShardingProperties.getOrderConsumerRetryDelayMillis()))
+                .deadLetterExchange(MQConstants.SECKILL_STAGE3_ORDER_EXCHANGE)
+                .deadLetterRoutingKey(MQConstants.SECKILL_STAGE3_ORDER_ROUTING_KEY)
+                .build();
     }
 
     @Bean
-    public Binding bindingSeckill(Queue seckillQueue, Exchange seckillExchange) {
-        return BindingBuilder.bind(seckillQueue).to(seckillExchange).with(MQConstants.SECKILL_ROUTING_KEY).noargs();
+    public Queue seckillStage3OrderDeadQueue() {
+        // 超过最大重试次数后由消费者显式投递到死信队列，供人工排查/补偿。
+        return QueueBuilder.durable(MQConstants.SECKILL_STAGE3_ORDER_DEAD_QUEUE).build();
+    }
+
+    @Bean
+    public Exchange seckillStage3OrderExchange() {
+        return ExchangeBuilder.directExchange(MQConstants.SECKILL_STAGE3_ORDER_EXCHANGE).durable(true).build();
+    }
+
+    @Bean
+    public Exchange seckillStage3OrderRetryExchange() {
+        return ExchangeBuilder.directExchange(MQConstants.SECKILL_STAGE3_ORDER_RETRY_EXCHANGE).durable(true).build();
+    }
+
+    @Bean
+    public Exchange seckillStage3OrderDeadExchange() {
+        return ExchangeBuilder.directExchange(MQConstants.SECKILL_STAGE3_ORDER_DEAD_EXCHANGE).durable(true).build();
+    }
+
+    @Bean
+    public Binding bindingSeckillStage3Order(Queue seckillStage3OrderQueue, Exchange seckillStage3OrderExchange) {
+        return BindingBuilder.bind(seckillStage3OrderQueue)
+                .to(seckillStage3OrderExchange)
+                .with(MQConstants.SECKILL_STAGE3_ORDER_ROUTING_KEY)
+                .noargs();
+    }
+
+    @Bean
+    public Binding bindingSeckillStage3OrderRetry(Queue seckillStage3OrderRetryQueue,
+                                                  Exchange seckillStage3OrderRetryExchange) {
+        return BindingBuilder.bind(seckillStage3OrderRetryQueue)
+                .to(seckillStage3OrderRetryExchange)
+                .with(MQConstants.SECKILL_STAGE3_ORDER_RETRY_ROUTING_KEY)
+                .noargs();
+    }
+
+    @Bean
+    public Binding bindingSeckillStage3OrderDead(Queue seckillStage3OrderDeadQueue,
+                                                 Exchange seckillStage3OrderDeadExchange) {
+        return BindingBuilder.bind(seckillStage3OrderDeadQueue)
+                .to(seckillStage3OrderDeadExchange)
+                .with(MQConstants.SECKILL_STAGE3_ORDER_DEAD_ROUTING_KEY)
+                .noargs();
     }
 
 }

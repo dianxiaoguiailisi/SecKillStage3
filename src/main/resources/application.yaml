@@ -1,5 +1,12 @@
 server:
   port: 8081
+  tomcat:
+    threads:
+      max: 800
+      min-spare: 100
+    max-connections: 2000
+    accept-count: 1000
+debug: false
 spring:
   application:
     name: hmdp
@@ -8,15 +15,22 @@ spring:
     url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
     username: root
     password: 123456
+    hikari:
+      minimum-idle: 128
+      maximum-pool-size: 512
+      connection-timeout: 3000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      keepalive-time: 30000
   redis:
     host: 127.0.0.1
     port: 6379
     password:  # redis没有设置密码时，此参数不需要设置
     lettuce:
       pool:
-        max-active: 10
-        max-idle: 10
-        min-idle: 1
+        max-active: 128
+        max-idle: 64
+        min-idle: 16
         time-between-eviction-runs: 10s
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
@@ -44,4 +58,75 @@ mybatis-plus:
   type-aliases-package: com.xydp.entity # 别名扫描包
 logging:
   level:
-    com.xydp: debug
+    root: warn
+    com.xydp: warn
+    org.springframework: warn
+    org.springframework.web: warn
+    org.springframework.jdbc.core: warn
+seckill:
+  sharding:
+    enabled: false
+    bucket-count-per-shard: 64
+    max-retry-times: 32
+    max-bucket-route-attempts: 8
+    max-connection-retry-times: 2
+    retryable-log-sample-rate: 1000
+    global-permits: 384
+    global-limit-ttl-millis: 30000
+    transfer-enabled: true
+    transfer-threshold: 32
+    transfer-batch-size: 128
+    transfer-queue-capacity: 4096
+    transfer-threads: 2
+    transfer-lock-lease-millis: 3000
+    transfer-debounce-millis: 1000
+    async-order-enabled: true
+    order-outbox-batch-size: 512
+    order-outbox-threads: 1
+    order-outbox-send-threads: 8
+    order-outbox-publish-batch-size: 64
+    order-outbox-queue-capacity: 4096
+    order-outbox-interval-millis: 50
+    order-outbox-empty-backoff-max-millis: 1000
+    order-outbox-max-retry-times: 100
+    order-outbox-processing-timeout-seconds: 10
+    order-outbox-rabbit-confirm-timeout-millis: 3000
+    order-outbox-publish-retry-base-millis: 500
+    order-outbox-publish-retry-max-millis: 60000
+    order-outbox-shard-lease-seconds: 5
+    order-outbox-data-source-minimum-idle: 1
+    order-outbox-data-source-maximum-pool-size: 8
+    order-outbox-data-source-connection-timeout-millis: 1000
+    order-consumer-max-retry-times: 5
+    order-consumer-retry-delay-millis: 2000
+    order-reconcile-enabled: true
+    order-reconcile-interval-millis: 30000
+    order-reconcile-batch-size: 128
+    order-reconcile-min-age-seconds: 30
+    order-reconcile-max-attempts: 20
+    order-reconcile-lease-seconds: 30
+    order-reconcile-stale-seconds: 300
+    center-sync-batch-size: 512
+    center-sync-interval-millis: 200
+    snapshot-data-source-enabled: true
+    snapshot-data-source:
+      driver-class-name: com.mysql.jdbc.Driver
+      jdbc-url: jdbc:mysql://127.0.0.1:3306/hmdp_snapshot?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=utf8
+      username: root
+      password: 123456
+      minimum-idle: 8
+      maximum-pool-size: 128
+      connection-timeout: 3000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+    order-data-source-enabled: false
+    order-data-source:
+      driver-class-name: com.mysql.jdbc.Driver
+      jdbc-url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useUnicode=true&characterEncoding=utf8
+      username: root
+      password: 123456
+      minimum-idle: 8
+      maximum-pool-size: 128
+      connection-timeout: 3000
+      idle-timeout: 600000
+      max-lifetime: 1800000

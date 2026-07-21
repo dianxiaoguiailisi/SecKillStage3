@@ -10,12 +10,22 @@ package com.xydp.utils;
  */
 public class MQConstants {
 
-    public static final String QUEUE = "queue";
+    public static final String SECKILL_STAGE3_ORDER_QUEUE = "seckill.stage3.order.queue";
 
-    public static final String SECKILL_QUEUE = "seckill.queue";
+    public static final String SECKILL_STAGE3_ORDER_RETRY_QUEUE = "seckill.stage3.order.retry.queue";
 
-    public static final String SECKILL_EXCHANGE = "seckill_exchange";
+    public static final String SECKILL_STAGE3_ORDER_DEAD_QUEUE = "seckill.stage3.order.dead.queue";
 
-    public static final String SECKILL_ROUTING_KEY = "seckill_routing_key";
+    public static final String SECKILL_STAGE3_ORDER_EXCHANGE = "seckill.stage3.order.exchange";
+
+    public static final String SECKILL_STAGE3_ORDER_RETRY_EXCHANGE = "seckill.stage3.order.retry.exchange";
+
+    public static final String SECKILL_STAGE3_ORDER_DEAD_EXCHANGE = "seckill.stage3.order.dead.exchange";
+
+    public static final String SECKILL_STAGE3_ORDER_ROUTING_KEY = "seckill.stage3.order";
+
+    public static final String SECKILL_STAGE3_ORDER_RETRY_ROUTING_KEY = "seckill.stage3.order.retry";
+
+    public static final String SECKILL_STAGE3_ORDER_DEAD_ROUTING_KEY = "seckill.stage3.order.dead";
 
 }

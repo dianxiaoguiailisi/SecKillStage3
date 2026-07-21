@@ -1,6 +1,5 @@
 package com.xydp.prevent;
 
-import cn.hutool.crypto.digest.MD5;
 import com.xydp.exception.BusinessException;
 import com.xydp.utils.IPUtils;
 import com.xydp.utils.RedisConstants;
@@ -16,7 +15,10 @@ import org.aspectj.lang.reflect.MethodSignature;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
@@ -46,10 +48,19 @@ import static com.xydp.utils.RedisConstants.ACCESS_LIMIT_USER_KEY;
 @Slf4j
 public class PreventAop {
 
+    private static final DefaultRedisScript<Long> ACCESS_LIMIT_SCRIPT;
+
+    static {
+        ACCESS_LIMIT_SCRIPT = new DefaultRedisScript<>();
+        ACCESS_LIMIT_SCRIPT.setLocation(new ClassPathResource("accessLimit.lua"));
+        ACCESS_LIMIT_SCRIPT.setResultType(Long.class);
+    }
+
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
 
     @Autowired
+    @Lazy
     private RedissonClient redissonClient;
 
     /**
@@ -65,81 +76,44 @@ public class PreventAop {
      */
     @Before("pointcut()")
     public void joinPoint(JoinPoint joinPoint) throws NoSuchMethodException {
-        // 这里主要限制每一个 IP 和 User 在规定时间内的最大访问次数
-        // ip 锁 和 user 锁
-        RLock ipLock = null, userLock = null;
-        boolean isIp = false, isUser = false;
-        try {
-            // 得到方法签名
-            MethodSignature signature = (MethodSignature) joinPoint.getSignature();
-            // 得到具体方法
-            Method method = joinPoint.getTarget().getClass().getMethod(signature.getName(), signature.getParameterTypes());
+        // 得到方法签名
+        MethodSignature signature = (MethodSignature) joinPoint.getSignature();
+        // 得到具体方法
+        Method method = joinPoint.getTarget().getClass().getMethod(signature.getName(), signature.getParameterTypes());
 
-            // 得到 Prevent 注解
-            Prevent prevent = method.getAnnotation(Prevent.class);
+        // 得到 Prevent 注解
+        Prevent prevent = method.getAnnotation(Prevent.class);
 
-            // 获得过期时间
-            long expire = prevent.value();
-            // 获得限制次数
-            int count = prevent.count();
-            // 获得提示消息
-            String message = prevent.message();
+        // 获得过期时间
+        long expire = prevent.value();
+        // 获得限制次数
+        int count = prevent.count();
+        // 获得提示消息
+        String message = prevent.message();
 
-            // 获得 http 请求
-            ServletRequestAttributes attributes = ((ServletRequestAttributes) RequestContextHolder.getRequestAttributes());
-            assert attributes != null;
-            HttpServletRequest request = attributes.getRequest();
+        // 获得 http 请求
+        ServletRequestAttributes attributes = ((ServletRequestAttributes) RequestContextHolder.getRequestAttributes());
+        assert attributes != null;
+        HttpServletRequest request = attributes.getRequest();
 
-            HttpServletResponse response = attributes.getResponse();
-            assert response != null;
-            response.setContentType("application/json;charset=UTF-8");
+        HttpServletResponse response = attributes.getResponse();
+        assert response != null;
+        response.setContentType("application/json;charset=UTF-8");
 
-            // todo：以下操作可以使用 lua 脚本进行实现，从而保证操作的原子性以及降低网络开销
-            // 得到限制 ip 的 key
-            String ipKey = ACCESS_LIMIT_IP_KEY + IPUtils.getIpAddr(request) + "-" + request.getRequestURI();
-            // 得到限制 user 的 key
-            String userKey = ACCESS_LIMIT_USER_KEY + UserHolder.getUser().getId() + "-" + request.getRequestURI();
+        // 得到限制 ip 的 key
+        String ipKey = ACCESS_LIMIT_IP_KEY + IPUtils.getIpAddr(request) + "-" + request.getRequestURI();
+        // 得到限制 user 的 key
+        String userKey = ACCESS_LIMIT_USER_KEY + UserHolder.getUser().getId() + "-" + request.getRequestURI();
 
-            // 获取 ip 锁
-            ipLock = redissonClient.getLock("lock:" + ipKey);
-            isIp = ipLock.tryLock();
-            if (!isIp) { // User - 相同用户在 Redis 已经限制了
-                throw new BusinessException("相同IP不能在同一时刻下单！");
-            }
-            // 获取 User 锁
-            userLock = redissonClient.getLock("lock:" + userKey);
-            isUser = userLock.tryLock();
-            if (!isUser) {
-                throw new BusinessException("相同用户不能在同一时刻下单！");
-            }
-            // 取得在限定时间内的访问次数
-            String ipVal = stringRedisTemplate.opsForValue().get(ipKey);
-            int ipCount = ipVal == null ? 0 : Integer.parseInt(ipVal);
-            String userVal = stringRedisTemplate.opsForValue().get(userKey);
-            int userCount = userVal == null ? 0 : Integer.parseInt(userVal);
-            if (ipCount < count && userCount < count) {
-                if (ipCount == 0) {
-                    stringRedisTemplate.opsForValue().set(ipKey, Integer.toString(1), expire, TimeUnit.SECONDS);
-                } else {
-                    stringRedisTemplate.opsForValue().increment(ipKey, 1);
-                }
-                if (userCount == 0) {
-                    stringRedisTemplate.opsForValue().set(userKey, Integer.toString(1), expire, TimeUnit.SECONDS);
-                } else {
-                    stringRedisTemplate.opsForValue().increment(userKey, 1);
-                }
-            } else {
-                message = "".equals(message) ? "相同IP或用户在" + expire + "秒内达到了最大访问次数：" + count : message;
-                throw new BusinessException(message);
-            }
-        } finally {
-            // 去释放已经拿到的锁
-            if (isIp) {
-                ipLock.unlock();
-            }
-            if (isUser) {
-                userLock.unlock();
-            }
+        Long allowed = stringRedisTemplate.execute(
+                ACCESS_LIMIT_SCRIPT,
+                Arrays.asList(ipKey, userKey),
+                Integer.toString(Math.max(1, count)),
+                Long.toString(Math.max(1L, expire))
+        );
+        if (allowed == null || allowed <= 0) {
+            message = "".equals(message) ? "相同IP或用户在" + expire + "秒内达到了最大访问次数：" + count : message;
+            throw new BusinessException(message);
         }
     }
 

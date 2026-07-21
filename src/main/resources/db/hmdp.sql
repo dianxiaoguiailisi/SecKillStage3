@@ -88,6 +88,11 @@ DROP TABLE IF EXISTS `tb_seckill_voucher`;
 CREATE TABLE `tb_seckill_voucher`  (
   `voucher_id` bigint(20) UNSIGNED NOT NULL COMMENT '关联的优惠券的id',
   `stock` int(8) NOT NULL COMMENT '库存',
+  `saleable_quantity` int(11) NOT NULL DEFAULT 0 COMMENT '中心桶总可售库存',
+  `occupy_quantity` int(11) NOT NULL DEFAULT 0 COMMENT '中心桶预占库存',
+  `setting_quantity` int(11) NOT NULL DEFAULT 0 COMMENT '中心桶累计设置库存',
+  `survivor_bucket` text NULL COMMENT '中心桶存活分桶列表快照',
+  `version` bigint(20) UNSIGNED NOT NULL DEFAULT 0 COMMENT '库存版本号',
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `begin_time` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00' COMMENT '生效时间',
   `end_time` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00' COMMENT '失效时间',
@@ -97,6 +102,57 @@ CREATE TABLE `tb_seckill_voucher`  (
 
 -- ----------------------------
 -- Records of tb_seckill_voucher
+-- ----------------------------
+
+-- ----------------------------
+-- Table structure for tb_seckill_stock_flow
+-- ----------------------------
+DROP TABLE IF EXISTS `tb_seckill_stock_flow`;
+CREATE TABLE `tb_seckill_stock_flow` (
+  `id` bigint(20) NOT NULL COMMENT '主键',
+  `order_id` bigint(20) NOT NULL COMMENT '订单id',
+  `voucher_id` bigint(20) UNSIGNED NOT NULL COMMENT '秒杀券id',
+  `user_id` bigint(20) UNSIGNED NOT NULL COMMENT '用户id',
+  `shard_no` int(11) NULL COMMENT '阶段三物理分片编号',
+  `bucket_no` int(11) NULL COMMENT '阶段三库存桶编号',
+  `change_quantity` int(11) NOT NULL COMMENT '库存变化量，扣减为-1',
+  `flow_type` tinyint(1) NOT NULL COMMENT '1扣减 2回补 3追加库存 4运营减少库存',
+  `event_status` tinyint(1) NOT NULL DEFAULT 0 COMMENT '建单事件：0待发布 1发布中 2已发布 3消费中 4成功 5发布失败 6消费终态失败',
+  `retry_count` int(11) NOT NULL DEFAULT 0 COMMENT '建单事件重试次数',
+  `publish_retry_count` int(11) NOT NULL DEFAULT 0 COMMENT 'MQ发布重试次数',
+  `consume_retry_count` int(11) NOT NULL DEFAULT 0 COMMENT '建单消费重试次数',
+  `next_publish_time` datetime NULL COMMENT '下次允许发布时间',
+  `last_publish_error` varchar(512) NULL COMMENT '最近一次MQ发布错误',
+  `last_consume_error` varchar(512) NULL COMMENT '最近一次建单消费错误',
+  `last_error` varchar(512) NULL COMMENT '最近一次建单事件失败原因',
+  `event_lease_token` varchar(64) NULL COMMENT 'Outbox/对账抢占租约令牌',
+  `event_lease_until` datetime NULL COMMENT 'Outbox/对账抢占租约到期时间',
+  `reconcile_count` int(11) NOT NULL DEFAULT 0 COMMENT '终态失败自动补建次数',
+  `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE KEY `uk_order_flow` (`order_id`, `flow_type`) USING BTREE,
+  KEY `idx_voucher_id` (`voucher_id`) USING BTREE,
+  KEY `idx_voucher_bucket` (`voucher_id`, `shard_no`, `bucket_no`) USING BTREE,
+  KEY `idx_event_status_update` (`event_status`, `update_time`) USING BTREE,
+  KEY `idx_outbox_scan` (`flow_type`, `event_status`, `update_time`, `id`) USING BTREE,
+  KEY `idx_outbox_publish_due` (`flow_type`, `event_status`, `next_publish_time`, `id`) USING BTREE,
+  KEY `idx_outbox_lease_due` (`flow_type`, `event_status`, `event_lease_until`, `id`) USING BTREE,
+  KEY `idx_outbox_lease_token` (`event_lease_token`, `id`) USING BTREE,
+  KEY `idx_order_reconcile` (`flow_type`, `event_status`, `update_time`, `reconcile_count`, `id`) USING BTREE
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '秒杀库存流水表，阶段三兼建单可靠事件' ROW_FORMAT = Compact;
+
+DROP TABLE IF EXISTS `tb_seckill_outbox_worker_lease`;
+CREATE TABLE `tb_seckill_outbox_worker_lease` (
+  `shard_no` int(11) NOT NULL,
+  `owner_id` varchar(64) NOT NULL,
+  `lease_until` datetime NOT NULL,
+  `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`shard_no`)
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COMMENT = 'Outbox分片扫描worker租约';
+
+-- ----------------------------
+-- Records of tb_seckill_stock_flow
 -- ----------------------------
 
 -- ----------------------------
@@ -1274,7 +1330,10 @@ CREATE TABLE `tb_voucher_order`  (
   `use_time` timestamp NULL DEFAULT NULL COMMENT '核销时间',
   `refund_time` timestamp NULL DEFAULT NULL COMMENT '退款时间',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  PRIMARY KEY (`id`) USING BTREE
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE KEY `uk_user_voucher` (`user_id`, `voucher_id`) USING BTREE,
+  KEY `idx_voucher_create` (`voucher_id`, `create_time`, `id`) USING BTREE,
+  KEY `idx_user_status_update` (`user_id`, `status`, `update_time`, `id`) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_general_ci ROW_FORMAT = Compact;
 
 -- ----------------------------

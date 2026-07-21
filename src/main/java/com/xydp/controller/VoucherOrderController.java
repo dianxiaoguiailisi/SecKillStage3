@@ -4,6 +4,7 @@ import com.xydp.dto.Result;
 import com.xydp.prevent.Prevent;
 import com.xydp.service.IVoucherOrderService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -32,5 +33,12 @@ public class VoucherOrderController {
     @Prevent(value = 10, count = 5)
     public Result seckillVoucher(@PathVariable("id") Long voucherId) {
         return voucherOrderService.seckillVoucher(voucherId);
+    }
+
+    @GetMapping("seckill/{id}/status/{orderId}")
+    public Result querySeckillOrderStatus(@PathVariable("id") Long voucherId,
+                                          @PathVariable("orderId") Long orderId) {
+        // 扣减成功只表示请求已受理；前端通过该接口跟踪异步建单结果。
+        return voucherOrderService.querySeckillOrderStatus(voucherId, orderId);
     }
 }

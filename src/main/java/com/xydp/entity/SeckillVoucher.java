@@ -38,6 +38,31 @@ public class SeckillVoucher implements Serializable {
     private Integer stock;
 
     /**
+     * 中心桶总可售库存。
+     */
+    private Integer saleableQuantity;
+
+    /**
+     * 中心桶预占库存，用于追加库存异步分配到分桶前暂存。
+     */
+    private Integer occupyQuantity;
+
+    /**
+     * 中心桶累计设置库存。
+     */
+    private Integer settingQuantity;
+
+    /**
+     * 当前有库存的分桶列表快照。
+     */
+    private String survivorBucket;
+
+    /**
+     * 库存版本号，用于更新 Redis 缓存时防止旧数据覆盖新数据
+     */
+    private Long version;
+
+    /**
      * 创建时间
      */
     private LocalDateTime createTime;
