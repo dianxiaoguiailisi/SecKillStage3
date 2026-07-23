@@ -3,6 +3,9 @@ SET NAMES utf8mb4;
 CREATE DATABASE IF NOT EXISTS `hmdp` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
 USE `hmdp`;
 
+-- 本文件用于新建阶段三库存分片。已有旧版分片不能只依赖 CREATE TABLE IF NOT EXISTS，
+-- 必须执行 stage3_split_stock_flow_outbox_migration.sql 完成 Outbox 数据回填和流水瘦身。
+
 DELIMITER $$
 
 DROP PROCEDURE IF EXISTS stage3_add_column_if_missing $$
@@ -111,30 +114,35 @@ CREATE TABLE IF NOT EXISTS `tb_seckill_stock_flow` (
   `bucket_no` int(11) NULL COMMENT '阶段三库存桶编号',
   `change_quantity` int(11) NOT NULL COMMENT '库存变化量，扣减为-1',
   `flow_type` tinyint(1) NOT NULL COMMENT '1扣减 2回补 3追加库存 4运营减少库存',
-  `event_status` tinyint(1) NOT NULL DEFAULT 0 COMMENT '建单事件：0待发布 1发布中 2已发布 3消费中 4成功 5发布失败 6消费终态失败',
-  `retry_count` int(11) NOT NULL DEFAULT 0 COMMENT '建单事件重试次数',
+  `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE KEY `uk_order_flow` (`order_id`, `flow_type`) USING BTREE,
+  KEY `idx_voucher_bucket` (`voucher_id`, `shard_no`, `bucket_no`) USING BTREE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '不可变秒杀库存事实流水' ROW_FORMAT = Compact;
+
+CREATE TABLE IF NOT EXISTS `tb_seckill_order_outbox` (
+  `flow_id` bigint(20) NOT NULL COMMENT '对应库存流水id',
+  `order_id` bigint(20) NOT NULL COMMENT '订单id',
+  `user_id` bigint(20) UNSIGNED NOT NULL COMMENT '用户id',
+  `voucher_id` bigint(20) UNSIGNED NOT NULL COMMENT '秒杀券id',
+  `stock_shard_no` int(11) NOT NULL COMMENT '库存物理分片编号',
+  `bucket_no` int(11) NOT NULL COMMENT '库存桶编号',
+  `event_status` tinyint(1) NOT NULL DEFAULT 0 COMMENT '0待发布 1发布中 2已发布 3消费中 4成功 5发布失败 6消费终态失败',
   `publish_retry_count` int(11) NOT NULL DEFAULT 0 COMMENT 'MQ发布重试次数',
   `consume_retry_count` int(11) NOT NULL DEFAULT 0 COMMENT '建单消费重试次数',
-  `next_publish_time` datetime NULL COMMENT '下次允许发布时间',
+  `reconcile_count` int(11) NOT NULL DEFAULT 0 COMMENT '终态失败自动补建次数',
+  `next_action_time` datetime NULL COMMENT '当前状态下次允许处理或租约到期时间',
+  `event_lease_token` varchar(64) NULL COMMENT 'Outbox/对账抢占租约令牌',
   `last_publish_error` varchar(512) NULL COMMENT '最近一次MQ发布错误',
   `last_consume_error` varchar(512) NULL COMMENT '最近一次建单消费错误',
   `last_error` varchar(512) NULL COMMENT '最近一次建单事件失败原因',
-  `event_lease_token` varchar(64) NULL COMMENT 'Outbox/对账抢占租约令牌',
-  `event_lease_until` datetime NULL COMMENT 'Outbox/对账抢占租约到期时间',
-  `reconcile_count` int(11) NOT NULL DEFAULT 0 COMMENT '终态失败自动补建次数',
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE KEY `uk_order_flow` (`order_id`, `flow_type`) USING BTREE,
-  KEY `idx_voucher_id` (`voucher_id`) USING BTREE,
-  KEY `idx_voucher_bucket` (`voucher_id`, `shard_no`, `bucket_no`) USING BTREE,
-  KEY `idx_event_status_update` (`event_status`, `update_time`) USING BTREE,
-  KEY `idx_outbox_scan` (`flow_type`, `event_status`, `update_time`, `id`) USING BTREE,
-  KEY `idx_outbox_publish_due` (`flow_type`, `event_status`, `next_publish_time`, `id`) USING BTREE,
-  KEY `idx_outbox_lease_due` (`flow_type`, `event_status`, `event_lease_until`, `id`) USING BTREE,
-  KEY `idx_outbox_lease_token` (`event_lease_token`, `id`) USING BTREE,
-  KEY `idx_order_reconcile` (`flow_type`, `event_status`, `update_time`, `reconcile_count`, `id`) USING BTREE
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '秒杀库存流水表，阶段三兼建单可靠事件' ROW_FORMAT = Compact;
+  PRIMARY KEY (`flow_id`) USING BTREE,
+  UNIQUE KEY `uk_order_id` (`order_id`) USING BTREE,
+  KEY `idx_status_action` (`event_status`, `next_action_time`, `flow_id`) USING BTREE,
+  KEY `idx_lease_token` (`event_lease_token`, `flow_id`) USING BTREE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '阶段三异步建单Outbox状态表' ROW_FORMAT = Compact;
 
 CREATE TABLE IF NOT EXISTS `tb_seckill_outbox_worker_lease` (
   `shard_no` int(11) NOT NULL COMMENT '库存分片编号',

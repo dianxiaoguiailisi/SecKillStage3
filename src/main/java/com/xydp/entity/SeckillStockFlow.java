@@ -11,7 +11,7 @@ import java.io.Serializable;
 import java.time.LocalDateTime;
 
 /**
- * 秒杀库存流水，用于追踪每一次真实库存扣减。
+ * 不可变秒杀库存事实流水，用于追踪每一次真实库存变化。
  */
 @Data
 @EqualsAndHashCode(callSuper = false)
@@ -50,47 +50,5 @@ public class SeckillStockFlow implements Serializable {
      */
     private Integer flowType;
 
-    /**
-     * 0待发布 1发布中 2已发布 3消费中 4成功 5发布失败 6消费终态失败。
-     */
-    private Integer eventStatus;
-
-    /**
-     * 阶段三异步建单事件重试次数。
-     */
-    private Integer retryCount;
-
-    /**
-     * Outbox发布重试次数，与订单消费重试分离。
-     */
-    private Integer publishRetryCount;
-
-    private Integer consumeRetryCount;
-
-    private LocalDateTime nextPublishTime;
-
-    private String lastPublishError;
-
-    private String lastConsumeError;
-
-    /**
-     * 最近一次事件处理失败原因。
-     */
-    private String lastError;
-
-    /**
-     * Outbox/对账抢占租约令牌，防止过期worker覆盖新状态。
-     */
-    private String eventLeaseToken;
-
-    private LocalDateTime eventLeaseUntil;
-
-    /**
-     * 常规重试耗尽后的自动对账补建次数。
-     */
-    private Integer reconcileCount;
-
     private LocalDateTime createTime;
-
-    private LocalDateTime updateTime;
 }

@@ -23,14 +23,16 @@ class SeckillStage3OrderOutboxServiceTest {
     @Test
     void markSentRequiresSendingStateAndCurrentLeaseToken() {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
-        when(jdbcTemplate.update(anyString(), any(), any(), any(), any())).thenReturn(1);
+        when(jdbcTemplate.update(anyString(), any(), any(), any(), any(), any())).thenReturn(1);
         SeckillStage3OrderOutboxService service = service();
         SeckillStage3OrderOutboxService.OutboxRow row = row("lease-a");
 
         assertTrue(service.markSent(jdbcTemplate, row));
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        verify(jdbcTemplate).update(sql.capture(), any(), any(), any(), any());
+        verify(jdbcTemplate).update(sql.capture(), any(), any(), any(), any(), any());
+        assertTrue(sql.getValue().contains("UPDATE tb_seckill_order_outbox"));
+        assertTrue(sql.getValue().contains("WHERE flow_id = ?"));
         assertTrue(sql.getValue().contains("event_status = ? AND event_lease_token = ?"));
     }
 
@@ -62,20 +64,22 @@ class SeckillStage3OrderOutboxServiceTest {
         ArgumentCaptor<String> updateLeaseToken = ArgumentCaptor.forClass(String.class);
         verify(jdbcTemplate, times(1)).update(
                 updateSql.capture(), any(), updateLeaseToken.capture(), any(), any(), any(), any());
-        assertTrue(updateSql.getValue().contains("ORDER BY id LIMIT ?"));
+        assertTrue(updateSql.getValue().contains("UPDATE tb_seckill_order_outbox"));
+        assertTrue(updateSql.getValue().contains("ORDER BY next_action_time, flow_id LIMIT ?"));
         assertTrue(updateSql.getValue().contains("event_lease_token = ?"));
 
         ArgumentCaptor<String> querySql = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<Object[]> queryArgs = ArgumentCaptor.forClass(Object[].class);
         verify(jdbcTemplate, times(1)).query(
                 querySql.capture(), queryArgs.capture(), any(RowMapper.class));
+        assertTrue(querySql.getValue().contains("FROM tb_seckill_order_outbox"));
         assertTrue(querySql.getValue().contains("event_lease_token = ?"));
         assertTrue(updateLeaseToken.getValue().equals(queryArgs.getValue()[1]));
     }
 
     private SeckillStage3OrderOutboxService.OutboxRow row(String leaseToken) {
         SeckillStage3OrderOutboxService.OutboxRow row = new SeckillStage3OrderOutboxService.OutboxRow();
-        row.setId(1L);
+        row.setFlowId(1L);
         row.setOrderId(2L);
         row.setVoucherId(3L);
         row.setUserId(4L);

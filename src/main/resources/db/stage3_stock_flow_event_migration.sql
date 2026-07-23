@@ -1,5 +1,8 @@
 SET NAMES utf8mb4;
 
+-- LEGACY：仅用于拆表前将库存流水扩展为 Outbox。
+-- 当前版本请执行 stage3_split_stock_flow_outbox_migration.sql。
+
 ALTER TABLE `tb_seckill_stock_flow`
   ADD COLUMN `event_status` tinyint(1) NOT NULL DEFAULT 0 COMMENT '建单事件状态：0待发送 1发送中 2已发送 3消费中 4成功 5失败' AFTER `flow_type`,
   ADD COLUMN `retry_count` int(11) NOT NULL DEFAULT 0 COMMENT '建单事件重试次数' AFTER `event_status`,

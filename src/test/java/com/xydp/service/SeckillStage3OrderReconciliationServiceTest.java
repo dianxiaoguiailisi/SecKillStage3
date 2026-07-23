@@ -59,7 +59,7 @@ class SeckillStage3OrderReconciliationServiceTest {
         service.reconcileClaimed(jdbcTemplate, row());
 
         verify(publisher).publish(anyString(), anyString(), any(), anyString(), anyLong());
-        verify(jdbcTemplate).update(anyString(), any(), any(), any(), any());
+        verify(jdbcTemplate).update(anyString(), any(), any(), any(), any(), any());
     }
 
     private SeckillStage3OrderReconciliationService.ReconcileRow row() {

@@ -40,7 +40,8 @@ class SeckillStage3OrderMqConsumerServiceTest {
         service.markConsumerRetry(message, new IllegalStateException("order db unavailable"));
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        verify(jdbcTemplate).update(sql.capture(), any(), any(), any(), any(), any());
+        verify(jdbcTemplate).update(sql.capture(), any(), any(), any(), any(), any(), any());
+        assertTrue(sql.getValue().contains("UPDATE tb_seckill_order_outbox"));
         assertTrue(sql.getValue().contains("consume_retry_count = consume_retry_count + 1"));
         assertFalse(sql.getValue().contains("publish_retry_count"));
     }
@@ -60,7 +61,7 @@ class SeckillStage3OrderMqConsumerServiceTest {
         when(shard.getJdbcTemplate()).thenReturn(jdbcTemplate);
         when(shard.getTransactionTemplate()).thenReturn(transactionTemplate);
         when(jdbcTemplate.queryForObject(
-                eq("SELECT event_status FROM tb_seckill_stock_flow WHERE id = ?"),
+                eq("SELECT event_status FROM tb_seckill_order_outbox WHERE flow_id = ?"),
                 eq(Integer.class),
                 eq(1L)
         )).thenReturn(SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISHED);
@@ -80,6 +81,7 @@ class SeckillStage3OrderMqConsumerServiceTest {
 
         SeckillStage3OrderMqConsumerService service = new SeckillStage3OrderMqConsumerService();
         ReflectionTestUtils.setField(service, "shardManager", shardManager);
+        ReflectionTestUtils.setField(service, "properties", new SeckillShardingProperties());
         ReflectionTestUtils.setField(service, "orderDataSourceManager", orderDataSourceManager);
         ReflectionTestUtils.setField(service, "snapshotService", snapshotService);
 

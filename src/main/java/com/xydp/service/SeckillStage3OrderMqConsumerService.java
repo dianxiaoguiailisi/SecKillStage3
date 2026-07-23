@@ -48,26 +48,28 @@ public class SeckillStage3OrderMqConsumerService {
             Integer eventStatus;
             try {
                 eventStatus = jdbcTemplate.queryForObject(
-                        "SELECT event_status FROM tb_seckill_stock_flow WHERE id = ?",
+                        "SELECT event_status FROM tb_seckill_order_outbox WHERE flow_id = ?",
                         Integer.class,
                         message.getFlowId()
                 );
             } catch (EmptyResultDataAccessException e) {
-                // 流水与扣减同事务，正常消息不可能缺少流水，不能静默ACK。
-                throw new IllegalStateException("阶段三 MQ 建单失败：库存流水不存在, flowId=" + message.getFlowId(), e);
+                // Outbox 与扣减同事务，正常消息不可能缺少事件，不能静默ACK。
+                throw new IllegalStateException("阶段三 MQ 建单失败：Outbox事件不存在, flowId=" + message.getFlowId(), e);
             }
 
-            // MQ至少一次投递：已成功消费的流水直接返回，外层仍会ACK本次重复消息。
+            // MQ至少一次投递：已成功消费的 Outbox 直接返回，外层仍会ACK本次重复消息。
             if (eventStatus != null && eventStatus == SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS) {
                 return null;
             }
 
             // INSERT IGNORE配合订单主键和(user_id,voucher_id)唯一键实现数据库级消费幂等。
             jdbcTemplate.update(
-                    "UPDATE tb_seckill_stock_flow " +
-                            "SET event_status = ?, event_lease_token = NULL, event_lease_until = NULL, " +
-                            "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status <> ?",
+                    "UPDATE tb_seckill_order_outbox " +
+                            "SET event_status = ?, event_lease_token = NULL, " +
+                            "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                            "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_CONSUMING,
+                    Math.max(1, properties.getOrderReconcileStaleSeconds()),
                     message.getFlowId(),
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
             );
@@ -90,17 +92,17 @@ public class SeckillStage3OrderMqConsumerService {
                 throw new IllegalStateException("阶段三 MQ 建单失败：扣减快照不存在或订单号不匹配");
             }
 
-            int flowRows = jdbcTemplate.update(
-                    "UPDATE tb_seckill_stock_flow " +
+            int outboxRows = jdbcTemplate.update(
+                    "UPDATE tb_seckill_order_outbox " +
                             "SET event_status = ?, last_error = NULL, last_consume_error = NULL, " +
-                            "event_lease_token = NULL, event_lease_until = NULL, " +
-                            "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status <> ?",
+                            "event_lease_token = NULL, next_action_time = NULL, " +
+                            "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS,
                     message.getFlowId(),
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
             );
-            if (flowRows != 1 && !flowAlreadySuccessful(jdbcTemplate, message.getFlowId())) {
-                throw new IllegalStateException("阶段三 MQ 建单失败：库存流水事件状态更新失败");
+            if (outboxRows != 1 && !outboxAlreadySuccessful(jdbcTemplate, message.getFlowId())) {
+                throw new IllegalStateException("阶段三 MQ 建单失败：Outbox事件状态更新失败");
             }
             return null;
         });
@@ -113,12 +115,12 @@ public class SeckillStage3OrderMqConsumerService {
         Integer eventStatus;
         try {
             eventStatus = stockJdbcTemplate.queryForObject(
-                    "SELECT event_status FROM tb_seckill_stock_flow WHERE id = ?",
+                    "SELECT event_status FROM tb_seckill_order_outbox WHERE flow_id = ?",
                     Integer.class,
                     message.getFlowId()
             );
         } catch (EmptyResultDataAccessException e) {
-            throw new IllegalStateException("阶段三 MQ 建单失败：库存流水不存在, flowId=" + message.getFlowId(), e);
+            throw new IllegalStateException("阶段三 MQ 建单失败：Outbox事件不存在, flowId=" + message.getFlowId(), e);
         }
 
         if (eventStatus != null && eventStatus == SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS) {
@@ -130,10 +132,12 @@ public class SeckillStage3OrderMqConsumerService {
         }
 
         stockJdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow " +
-                        "SET event_status = ?, event_lease_token = NULL, event_lease_until = NULL, " +
-                        "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status <> ?",
+                "UPDATE tb_seckill_order_outbox " +
+                        "SET event_status = ?, event_lease_token = NULL, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_CONSUMING,
+                Math.max(1, properties.getOrderReconcileStaleSeconds()),
                 message.getFlowId(),
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
         );
@@ -153,17 +157,17 @@ public class SeckillStage3OrderMqConsumerService {
             return null;
         });
 
-        int flowRows = stockJdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow " +
+        int outboxRows = stockJdbcTemplate.update(
+                "UPDATE tb_seckill_order_outbox " +
                         "SET event_status = ?, last_error = NULL, last_consume_error = NULL, " +
-                        "event_lease_token = NULL, event_lease_until = NULL, " +
-                        "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status <> ?",
+                        "event_lease_token = NULL, next_action_time = NULL, " +
+                        "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS,
                 message.getFlowId(),
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
         );
-        if (flowRows != 1 && !flowAlreadySuccessful(stockJdbcTemplate, message.getFlowId())) {
-            throw new IllegalStateException("阶段三 MQ 建单失败：库存流水事件状态更新失败");
+        if (outboxRows != 1 && !outboxAlreadySuccessful(stockJdbcTemplate, message.getFlowId())) {
+            throw new IllegalStateException("阶段三 MQ 建单失败：Outbox事件状态更新失败");
         }
     }
 
@@ -191,9 +195,9 @@ public class SeckillStage3OrderMqConsumerService {
         return rows != null && rows == 1;
     }
 
-    private boolean flowAlreadySuccessful(JdbcTemplate jdbcTemplate, long flowId) {
+    private boolean outboxAlreadySuccessful(JdbcTemplate jdbcTemplate, long flowId) {
         Integer rows = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM tb_seckill_stock_flow WHERE id = ? AND event_status = ?",
+                "SELECT COUNT(*) FROM tb_seckill_order_outbox WHERE flow_id = ? AND event_status = ?",
                 Integer.class,
                 flowId,
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
@@ -219,29 +223,33 @@ public class SeckillStage3OrderMqConsumerService {
                 : SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISHED;
         if (dead) {
             shard.getJdbcTemplate().update(
-                    "UPDATE tb_seckill_stock_flow " +
+                    "UPDATE tb_seckill_order_outbox " +
                             "SET event_status = ?, consume_retry_count = GREATEST(consume_retry_count + 1, ?), " +
                             "last_consume_error = ?, last_error = ?, " +
-                            "event_lease_token = NULL, event_lease_until = NULL, " +
-                            "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status <> ?",
+                            "event_lease_token = NULL, " +
+                            "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                            "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                     status,
                     Math.max(1, properties.getOrderConsumerMaxRetryTimes()),
                     truncate(e == null ? null : e.getMessage()),
                     truncate(e == null ? null : e.getMessage()),
+                    Math.max(1, properties.getOrderReconcileMinAgeSeconds()),
                     message.getFlowId(),
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
             );
             return;
         }
         shard.getJdbcTemplate().update(
-                "UPDATE tb_seckill_stock_flow " +
+                "UPDATE tb_seckill_order_outbox " +
                         "SET event_status = ?, consume_retry_count = consume_retry_count + 1, " +
                         "last_consume_error = ?, last_error = ?, " +
-                        "event_lease_token = NULL, event_lease_until = NULL, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND event_status <> ?",
+                        "event_lease_token = NULL, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "update_time = CURRENT_TIMESTAMP WHERE flow_id = ? AND event_status <> ?",
                 status,
                 truncate(e == null ? null : e.getMessage()),
                 truncate(e == null ? null : e.getMessage()),
+                Math.max(1, properties.getOrderReconcileStaleSeconds()),
                 message.getFlowId(),
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
         );

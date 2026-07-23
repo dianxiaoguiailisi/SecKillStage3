@@ -1,6 +1,9 @@
 SET NAMES utf8mb4;
 USE `hmdp`;
 
+-- LEGACY：仅用于拆表前的 P0 结构。当前版本请执行
+-- stage3_split_stock_flow_outbox_migration.sql，不要在拆表后重复执行本脚本。
+
 DELIMITER $$
 
 DROP PROCEDURE IF EXISTS stage3_p0_add_column_if_missing $$

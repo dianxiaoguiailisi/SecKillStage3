@@ -353,16 +353,15 @@ public class SeckillStage3StockAdjustmentService {
                 );
                 jdbcTemplate.update(
                         "INSERT INTO tb_seckill_stock_flow " +
-                                "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type, event_status) " +
-                                "VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                                "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type) " +
+                                "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
                         redisIdWorker.nextId("stock_flow"),
                         row.getId(),
                         row.getVoucherId(),
                         row.getShardNo(),
                         row.getBucketNo(),
                         row.getQuantity(),
-                        FLOW_TYPE_INCREASE,
-                        SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
+                        FLOW_TYPE_INCREASE
                 );
             }
 
@@ -448,16 +447,15 @@ public class SeckillStage3StockAdjustmentService {
         BucketRow bucket = queryBucket(jdbcTemplate, voucherId, shard.getShardNo(), bucketNo);
         jdbcTemplate.update(
                 "INSERT INTO tb_seckill_stock_flow " +
-                        "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type, event_status) " +
-                        "VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                        "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type) " +
+                        "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
                 redisIdWorker.nextId("stock_flow"),
                 adjustmentId,
                 voucherId,
                 shard.getShardNo(),
                 bucketNo,
                 -amount,
-                FLOW_TYPE_ADMIN_DECREASE,
-                SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS
+                FLOW_TYPE_ADMIN_DECREASE
         );
 
         DecreaseResult result = new DecreaseResult();

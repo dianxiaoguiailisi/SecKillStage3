@@ -23,7 +23,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 阶段三库存流水 Outbox sender。
+ * 阶段三独立建单 Outbox sender。
  *
  * P1：Outbox只负责把数据库事件可靠投递到RabbitMQ，不再介入已发布消息的消费重试。
  * P2：扫描与发送解耦，使用有界队列、并行Confirm worker、独立小连接池和分片扫描租约。
@@ -48,7 +48,7 @@ public class SeckillStage3OrderOutboxService {
     /** 订单已经幂等写入，库存事件完成收敛。 */
     public static final int OUTBOX_STATUS_SUCCESS = 4;
 
-    /** MQ 发布失败，等待 next_publish_time 到期后重试。 */
+    /** MQ 发布失败，等待 next_action_time 到期后重试。 */
     public static final int OUTBOX_STATUS_PUBLISH_FAILED = 5;
     /** @deprecated 保留编译兼容，5现在仅表示发布失败。 */
     @Deprecated
@@ -237,7 +237,6 @@ public class SeckillStage3OrderOutboxService {
             rows.addAll(claimBatch(jdbcTemplate, ClaimType.PENDING,
                     pendingLimit, timeoutSeconds, maxRetryTimes));
         }
-
         int enqueued = 0;
         for (OutboxRow row : rows) {
             if (sendQueue.offer(row)) {
@@ -253,35 +252,30 @@ public class SeckillStage3OrderOutboxService {
 
     /**
      * 使用一个批次租约令牌原子更新最多 limit 条事件，再按令牌读取本次真正抢到的记录。
-     * 批次 UPDATE 是一个短自动提交事务；进程宕机时记录会在 event_lease_until 到期后被回收。
+     * 批次 UPDATE 是一个短自动提交事务；进程宕机时记录会在 next_action_time 到期后被回收。
      */
     List<OutboxRow> claimBatch(JdbcTemplate jdbcTemplate, ClaimType type, int limit,
                                int timeoutSeconds, int maxRetryTimes) {
         if (limit <= 0) {
             return java.util.Collections.emptyList();
         }
-
         String eligibility;
         String orderBy;
         List<Object> eligibilityArgs = new ArrayList<>();
         switch (type) {
             case PUBLISH_FAILED:
-                eligibility = "event_status = ? " +
-                        "AND (next_publish_time IS NULL OR next_publish_time <= CURRENT_TIMESTAMP)";
-                orderBy = "ORDER BY next_publish_time, id";
+                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
+                orderBy = "ORDER BY next_action_time, flow_id";
                 eligibilityArgs.add(OUTBOX_STATUS_PUBLISH_FAILED);
                 break;
             case EXPIRED_SENDING:
-                eligibility = "event_status = ? AND " +
-                        "((event_lease_until IS NOT NULL AND event_lease_until <= CURRENT_TIMESTAMP) OR " +
-                        "(event_lease_until IS NULL AND TIMESTAMPDIFF(SECOND, update_time, CURRENT_TIMESTAMP) >= ?))";
-                orderBy = "ORDER BY event_lease_until, id";
+                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
+                orderBy = "ORDER BY next_action_time, flow_id";
                 eligibilityArgs.add(OUTBOX_STATUS_SENDING);
-                eligibilityArgs.add(timeoutSeconds);
                 break;
             case PENDING:
-                eligibility = "event_status = ?";
-                orderBy = "ORDER BY id";
+                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
+                orderBy = "ORDER BY next_action_time, flow_id";
                 eligibilityArgs.add(OUTBOX_STATUS_PENDING);
                 break;
             default:
@@ -298,12 +292,11 @@ public class SeckillStage3OrderOutboxService {
         updateArgs.add(limit);
 
         int updated = jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET event_status = ?, " +
-                        "publish_retry_count = publish_retry_count + 1, next_publish_time = NULL, " +
+                "UPDATE tb_seckill_order_outbox SET event_status = ?, " +
                         "last_publish_error = NULL, last_error = NULL, event_lease_token = ?, " +
-                        "event_lease_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
-                        "update_time = CURRENT_TIMESTAMP WHERE flow_type = 1 " +
-                        "AND publish_retry_count < ? AND " + eligibility + " " + orderBy + " LIMIT ?",
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "publish_retry_count = publish_retry_count + 1, update_time = CURRENT_TIMESTAMP " +
+                        "WHERE publish_retry_count < ? AND " + eligibility + " " + orderBy + " LIMIT ?",
                 updateArgs.toArray()
         );
         if (updated == 0) {
@@ -311,13 +304,13 @@ public class SeckillStage3OrderOutboxService {
         }
 
         List<OutboxRow> rows = jdbcTemplate.query(
-                "SELECT id, order_id, user_id, voucher_id, shard_no AS stock_shard_no, bucket_no, " +
-                        "publish_retry_count FROM tb_seckill_stock_flow WHERE flow_type = 1 " +
-                        "AND event_status = ? AND event_lease_token = ? ORDER BY id",
+                "SELECT flow_id, order_id, user_id, voucher_id, stock_shard_no, bucket_no, " +
+                        "publish_retry_count FROM tb_seckill_order_outbox " +
+                        "WHERE event_status = ? AND event_lease_token = ? ORDER BY flow_id",
                 new Object[]{OUTBOX_STATUS_SENDING, leaseToken},
                 (rs, rowNum) -> {
                     OutboxRow row = new OutboxRow();
-                    row.setId(rs.getLong("id"));
+                    row.setFlowId(rs.getLong("flow_id"));
                     row.setOrderId(rs.getLong("order_id"));
                     row.setUserId(rs.getLong("user_id"));
                     row.setVoucherId(rs.getLong("voucher_id"));
@@ -379,7 +372,7 @@ public class SeckillStage3OrderOutboxService {
 
     private ReliableRabbitPublisher.PublishRequest toPublishRequest(OutboxRow row) {
         SeckillStage3OrderMessage message = new SeckillStage3OrderMessage();
-        message.setFlowId(row.getId());
+        message.setFlowId(row.getFlowId());
         message.setOrderId(row.getOrderId());
         message.setUserId(row.getUserId());
         message.setVoucherId(row.getVoucherId());
@@ -390,18 +383,21 @@ public class SeckillStage3OrderOutboxService {
                 MQConstants.SECKILL_STAGE3_ORDER_EXCHANGE,
                 MQConstants.SECKILL_STAGE3_ORDER_ROUTING_KEY,
                 message,
-                "order:" + row.getId() + ":" + row.getLeaseToken()
+                "order:" + row.getFlowId() + ":" + row.getLeaseToken()
         );
     }
 
     boolean markSent(JdbcTemplate jdbcTemplate, OutboxRow row) {
         // 必须同时匹配 SENDING 和 lease token，防止超时旧 worker 覆盖新 worker 的状态。
         int rows = jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET event_status = ?, last_publish_error = NULL, last_error = NULL, " +
-                        "event_lease_token = NULL, event_lease_until = NULL, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND event_status = ? AND event_lease_token = ?",
+                "UPDATE tb_seckill_order_outbox SET event_status = ?, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "last_publish_error = NULL, last_error = NULL, event_lease_token = NULL, " +
+                        "update_time = CURRENT_TIMESTAMP " +
+                        "WHERE flow_id = ? AND event_status = ? AND event_lease_token = ?",
                 OUTBOX_STATUS_PUBLISHED,
-                row.getId(),
+                Math.max(1, properties.getOrderReconcileStaleSeconds()),
+                row.getFlowId(),
                 OUTBOX_STATUS_SENDING,
                 row.getLeaseToken()
         );
@@ -414,28 +410,29 @@ public class SeckillStage3OrderOutboxService {
             long delayMillis = publishRetryDelayMillis(row.getPublishRetryCount());
             Timestamp nextPublishTime = new Timestamp(System.currentTimeMillis() + delayMillis);
             int rows = jdbcTemplate.update(
-                    "UPDATE tb_seckill_stock_flow SET event_status = ?, next_publish_time = ?, " +
-                            "last_publish_error = ?, last_error = ?, event_lease_token = NULL, event_lease_until = NULL, " +
-                            "update_time = CURRENT_TIMESTAMP WHERE id = ? AND event_status = ? AND event_lease_token = ?",
+                    "UPDATE tb_seckill_order_outbox SET event_status = ?, next_action_time = ?, " +
+                            "last_publish_error = ?, last_error = ?, event_lease_token = NULL, " +
+                            "update_time = CURRENT_TIMESTAMP " +
+                            "WHERE flow_id = ? AND event_status = ? AND event_lease_token = ?",
                     OUTBOX_STATUS_PUBLISH_FAILED,
                     nextPublishTime,
                     truncate(e.getMessage()),
                     truncate(e.getMessage()),
-                    row.getId(),
+                    row.getFlowId(),
                     OUTBOX_STATUS_SENDING,
                     row.getLeaseToken()
             );
             if (rows == 1) {
                 log.warn("Outbox发布失败，flowId={}, publishAttempt={}, nextDelayMs={}, cause={}",
-                        row.getId(), row.getPublishRetryCount(), delayMillis, e.getMessage());
+                        row.getFlowId(), row.getPublishRetryCount(), delayMillis, e.getMessage());
                 return true;
             }
             log.info("忽略过期Outbox发送者的失败回写，flowId={}, leaseToken={}",
-                    row.getId(), row.getLeaseToken());
+                    row.getFlowId(), row.getLeaseToken());
             return false;
         } catch (Exception updateException) {
             log.warn("Outbox失败状态回写异常，flowId={}, cause={}",
-                    row.getId(), updateException.getMessage());
+                    row.getFlowId(), updateException.getMessage());
             return false;
         }
     }
@@ -504,7 +501,7 @@ public class SeckillStage3OrderOutboxService {
 
     @Data
     static class OutboxRow {
-        private Long id;
+        private Long flowId;
         private Long orderId;
         private Long userId;
         private Long voucherId;

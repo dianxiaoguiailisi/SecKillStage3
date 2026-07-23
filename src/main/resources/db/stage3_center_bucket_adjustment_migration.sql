@@ -1,6 +1,9 @@
 SET NAMES utf8mb4;
 USE `hmdp`;
 
+-- 注意：其中 event_status/retry_count/last_error 部分仅兼容拆表前旧结构。
+-- 当前版本最终必须再执行 stage3_split_stock_flow_outbox_migration.sql。
+
 DELIMITER $$
 
 DROP PROCEDURE IF EXISTS stage3_add_column_if_missing $$

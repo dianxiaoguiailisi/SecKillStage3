@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * 终态失败订单对账与自动补建。
  *
- * 只处理已经耗尽常规重试次数的扣减流水。若订单已存在则收敛为SUCCESS；
+ * 只处理已经耗尽常规重试次数或消费超时的 Outbox。若订单已存在则收敛为SUCCESS；
  * 若订单不存在且快照合法，则可靠地重新投递建单消息。
  * 不在订单事实未确定时自动回补库存，避免“订单已创建但库存又加回”导致超卖。
  */
@@ -92,37 +92,32 @@ public class SeckillStage3OrderReconciliationService {
         JdbcTemplate jdbcTemplate = shard.getJdbcTemplate();
         int maxPublishRetryTimes = Math.max(1, properties.getOrderOutboxMaxRetryTimes());
         int maxAttempts = Math.max(1, properties.getOrderReconcileMaxAttempts());
-        int minAgeSeconds = Math.max(1, properties.getOrderReconcileMinAgeSeconds());
-        int staleSeconds = Math.max(minAgeSeconds, properties.getOrderReconcileStaleSeconds());
         int batchSize = Math.max(1, properties.getOrderReconcileBatchSize());
 
         List<ReconcileRow> rows = jdbcTemplate.query(
-                "SELECT id, order_id, user_id, voucher_id, shard_no, bucket_no, event_status, " +
+                "SELECT flow_id, order_id, user_id, voucher_id, stock_shard_no, bucket_no, event_status, " +
                         "publish_retry_count, consume_retry_count, reconcile_count " +
-                        "FROM tb_seckill_stock_flow WHERE flow_type = 1 AND reconcile_count < ? " +
-                        "AND (event_lease_until IS NULL OR event_lease_until <= CURRENT_TIMESTAMP) " +
-                        "AND (((event_status = ? OR (event_status = ? AND publish_retry_count >= ?)) " +
-                        "AND TIMESTAMPDIFF(SECOND, update_time, CURRENT_TIMESTAMP) >= ?) OR " +
-                        "(event_status IN (?, ?) AND TIMESTAMPDIFF(SECOND, update_time, CURRENT_TIMESTAMP) >= ?)) " +
-                        "ORDER BY update_time, id LIMIT ?",
+                        "FROM tb_seckill_order_outbox WHERE reconcile_count < ? " +
+                        "AND next_action_time <= CURRENT_TIMESTAMP " +
+                        "AND (event_status = ? OR (event_status = ? AND publish_retry_count >= ?) " +
+                        "OR event_status IN (?, ?)) " +
+                        "ORDER BY next_action_time, flow_id LIMIT ?",
                 new Object[]{
                         maxAttempts,
                         SeckillStage3OrderOutboxService.OUTBOX_STATUS_DEAD,
                         SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISH_FAILED,
                         maxPublishRetryTimes,
-                        minAgeSeconds,
                         SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISHED,
                         SeckillStage3OrderOutboxService.OUTBOX_STATUS_CONSUMING,
-                        staleSeconds,
                         batchSize
                 },
                 (rs, rowNum) -> {
                     ReconcileRow row = new ReconcileRow();
-                    row.setFlowId(rs.getLong("id"));
+                    row.setFlowId(rs.getLong("flow_id"));
                     row.setOrderId(rs.getLong("order_id"));
                     row.setUserId(rs.getLong("user_id"));
                     row.setVoucherId(rs.getLong("voucher_id"));
-                    row.setShardNo(rs.getInt("shard_no"));
+                    row.setShardNo(rs.getInt("stock_shard_no"));
                     row.setBucketNo(rs.getInt("bucket_no"));
                     row.setExpectedStatus(rs.getInt("event_status"));
                     row.setPublishRetryCount(rs.getInt("publish_retry_count"));
@@ -133,10 +128,7 @@ public class SeckillStage3OrderReconciliationService {
         );
 
         for (ReconcileRow row : rows) {
-            int requiredAge = row.getExpectedStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISHED
-                    || row.getExpectedStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_CONSUMING
-                    ? staleSeconds : minAgeSeconds;
-            if (!claim(jdbcTemplate, row, maxPublishRetryTimes, maxAttempts, requiredAge)) {
+            if (!claim(jdbcTemplate, row, maxPublishRetryTimes, maxAttempts)) {
                 continue;
             }
             reconcileClaimed(jdbcTemplate, row);
@@ -144,23 +136,21 @@ public class SeckillStage3OrderReconciliationService {
     }
 
     boolean claim(JdbcTemplate jdbcTemplate, ReconcileRow row, int maxPublishRetryTimes,
-                  int maxAttempts, int minAgeSeconds) {
+                  int maxAttempts) {
         String leaseToken = UUID.randomUUID().toString();
         int leaseSeconds = Math.max(5, properties.getOrderReconcileLeaseSeconds());
         int rows = jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET event_lease_token = ?, " +
-                        "event_lease_until = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                "UPDATE tb_seckill_order_outbox SET event_lease_token = ?, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
                         "reconcile_count = reconcile_count + 1, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND flow_type = 1 AND event_status = ? " +
-                        "AND reconcile_count < ? AND TIMESTAMPDIFF(SECOND, update_time, CURRENT_TIMESTAMP) >= ? " +
-                        "AND (? <> ? OR publish_retry_count >= ?) " +
-                        "AND (event_lease_until IS NULL OR event_lease_until <= CURRENT_TIMESTAMP)",
+                        "WHERE flow_id = ? AND event_status = ? AND reconcile_count < ? " +
+                        "AND next_action_time <= CURRENT_TIMESTAMP " +
+                        "AND (? <> ? OR publish_retry_count >= ?)",
                 leaseToken,
                 leaseSeconds,
                 row.getFlowId(),
                 row.getExpectedStatus(),
                 maxAttempts,
-                minAgeSeconds,
                 row.getExpectedStatus(),
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISH_FAILED,
                 maxPublishRetryTimes
@@ -205,10 +195,10 @@ public class SeckillStage3OrderReconciliationService {
 
     private void markSuccess(JdbcTemplate jdbcTemplate, ReconcileRow row) {
         jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET event_status = ?, last_error = NULL, " +
+                "UPDATE tb_seckill_order_outbox SET event_status = ?, next_action_time = NULL, last_error = NULL, " +
                         "last_publish_error = NULL, last_consume_error = NULL, " +
-                        "event_lease_token = NULL, event_lease_until = NULL, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND event_status = ? AND event_lease_token = ?",
+                        "event_lease_token = NULL, update_time = CURRENT_TIMESTAMP " +
+                        "WHERE flow_id = ? AND event_status = ? AND event_lease_token = ?",
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS,
                 row.getFlowId(),
                 row.getExpectedStatus(),
@@ -218,12 +208,15 @@ public class SeckillStage3OrderReconciliationService {
 
     private void markRequeued(JdbcTemplate jdbcTemplate, ReconcileRow row) {
         jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET event_status = ?, publish_retry_count = 0, " +
-                        "consume_retry_count = 0, next_publish_time = NULL, last_publish_error = NULL, " +
+                "UPDATE tb_seckill_order_outbox SET event_status = ?, publish_retry_count = 0, " +
+                        "consume_retry_count = 0, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "last_publish_error = NULL, " +
                         "last_consume_error = NULL, last_error = NULL, " +
-                        "event_lease_token = NULL, event_lease_until = NULL, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND event_status = ? AND event_lease_token = ?",
+                        "event_lease_token = NULL, update_time = CURRENT_TIMESTAMP " +
+                        "WHERE flow_id = ? AND event_status = ? AND event_lease_token = ?",
                 SeckillStage3OrderOutboxService.OUTBOX_STATUS_SENT,
+                Math.max(1, properties.getOrderReconcileStaleSeconds()),
                 row.getFlowId(),
                 row.getExpectedStatus(),
                 row.getLeaseToken()
@@ -232,10 +225,12 @@ public class SeckillStage3OrderReconciliationService {
 
     private void releaseFailed(JdbcTemplate jdbcTemplate, ReconcileRow row, Exception e) {
         jdbcTemplate.update(
-                "UPDATE tb_seckill_stock_flow SET last_error = ?, event_lease_token = NULL, " +
-                        "event_lease_until = NULL, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE id = ? AND event_status = ? AND event_lease_token = ?",
+                "UPDATE tb_seckill_order_outbox SET last_error = ?, event_lease_token = NULL, " +
+                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
+                        "update_time = CURRENT_TIMESTAMP " +
+                        "WHERE flow_id = ? AND event_status = ? AND event_lease_token = ?",
                 truncate(e.getMessage()),
+                Math.max(1, properties.getOrderReconcileMinAgeSeconds()),
                 row.getFlowId(),
                 row.getExpectedStatus(),
                 row.getLeaseToken()

@@ -228,11 +228,11 @@ public class Stage3ShardedHttpSeckillPressureMain {
                 }
                 result.orderCount = count(connection, "tb_voucher_order", config.voucherId);
                 result.flowCount = count(connection, "tb_seckill_stock_flow", config.voucherId);
-                result.flowEventCount = countWhere(connection, "tb_seckill_stock_flow", config.voucherId, "flow_type = 1");
-                result.flowEventSuccessCount = countWhere(connection, "tb_seckill_stock_flow", config.voucherId, "flow_type = 1 AND event_status = 4");
-                result.flowEventPendingCount = countWhere(connection, "tb_seckill_stock_flow", config.voucherId, "flow_type = 1 AND event_status <> 4");
-                result.flowEventFailedCount = countWhere(connection, "tb_seckill_stock_flow", config.voucherId,
-                        "flow_type = 1 AND event_status IN (5, 6)");
+                result.flowEventCount = count(connection, "tb_seckill_order_outbox", config.voucherId);
+                result.flowEventSuccessCount = countWhere(connection, "tb_seckill_order_outbox", config.voucherId, "event_status = 4");
+                result.flowEventPendingCount = countWhere(connection, "tb_seckill_order_outbox", config.voucherId, "event_status <> 4");
+                result.flowEventFailedCount = countWhere(connection, "tb_seckill_order_outbox", config.voucherId,
+                        "event_status IN (5, 6)");
                 if (i == 0) {
                     try (PreparedStatement ps = connection.prepareStatement(
                             "SELECT stock, version FROM tb_seckill_voucher WHERE voucher_id = ?")) {
@@ -287,6 +287,7 @@ public class Stage3ShardedHttpSeckillPressureMain {
     private static void cleanup(Config config) throws SQLException {
         for (String jdbcUrl : config.shardJdbcUrls) {
             try (Connection connection = DriverManager.getConnection(jdbcUrl, config.user, config.password)) {
+                execute(connection, "DELETE FROM tb_seckill_order_outbox WHERE voucher_id = ?", config.voucherId);
                 execute(connection, "DELETE FROM tb_seckill_stock_flow WHERE voucher_id = ?", config.voucherId);
                 execute(connection, "DELETE FROM tb_voucher_order WHERE voucher_id = ?", config.voucherId);
                 execute(connection, "DELETE FROM tb_seckill_voucher_bucket WHERE voucher_id = ?", config.voucherId);

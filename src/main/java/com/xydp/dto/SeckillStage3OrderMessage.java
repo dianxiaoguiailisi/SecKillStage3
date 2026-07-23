@@ -5,7 +5,7 @@ import lombok.Data;
 import java.io.Serializable;
 
 /**
- * 阶段三库存流水事件投递到 RabbitMQ 的建单消息。
+ * 阶段三独立 Outbox 投递到 RabbitMQ 的建单消息。
  */
 @Data
 public class SeckillStage3OrderMessage implements Serializable {

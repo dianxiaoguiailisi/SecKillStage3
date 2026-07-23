@@ -10,15 +10,15 @@ CREATE PROCEDURE stage3_batch_claim_add_index_if_missing()
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.tables
-        WHERE table_schema = DATABASE() AND table_name = 'tb_seckill_stock_flow'
+        WHERE table_schema = DATABASE() AND table_name = 'tb_seckill_order_outbox'
     ) AND NOT EXISTS (
         SELECT 1 FROM information_schema.statistics
         WHERE table_schema = DATABASE()
-          AND table_name = 'tb_seckill_stock_flow'
-          AND index_name = 'idx_outbox_lease_token'
+          AND table_name = 'tb_seckill_order_outbox'
+          AND index_name = 'idx_lease_token'
     ) THEN
-        ALTER TABLE `tb_seckill_stock_flow`
-            ADD KEY `idx_outbox_lease_token` (`event_lease_token`, `id`);
+        ALTER TABLE `tb_seckill_order_outbox`
+            ADD KEY `idx_lease_token` (`event_lease_token`, `flow_id`);
     END IF;
 END $$
 

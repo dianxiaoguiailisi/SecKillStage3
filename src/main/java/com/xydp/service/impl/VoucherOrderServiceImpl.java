@@ -14,7 +14,8 @@ import javax.annotation.Resource;
 /**
  * 优惠券订单服务实现类。
  *
- * 最终秒杀运行态只走阶段三链路：Redis 预热/限流 + PolarDB 分片分桶 + stock_flow 可靠事件 + MQ 异步建单。
+ * 最终秒杀运行态只走阶段三链路：Redis 预热/限流 + PolarDB 分片分桶
+ * + 不可变库存流水 + 独立 Outbox + MQ 异步建单。
  */
 @Service
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {

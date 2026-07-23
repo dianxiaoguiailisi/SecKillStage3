@@ -277,10 +277,10 @@ public class SeckillStage3OrderService {
             dto.setEventStatus(SeckillStage3OrderOutboxService.OUTBOX_STATUS_SUCCESS);
             return dto;
         } catch (Exception ignored) {
-            // 订单异步创建，未查到订单时继续查询库存流水状态。
+            // 订单异步创建，未查到最终订单时继续查询库存事实与 Outbox 状态。
         }
 
-        // 没有最终订单时，库存流水用于区分“尚未扣减”和“已扣减、正在建单”。
+        // 没有最终订单时，库存事实流水用于确认是否已经扣减。
         FlowRow row = findDeductFlow(shard, orderId);
         if (row == null) {
             dto.setLastError(snapshot.getLastError());
@@ -294,14 +294,23 @@ public class SeckillStage3OrderService {
             }
             return dto;
         }
-        dto.setEventStatus(row.getEventStatus());
-        dto.setLastError(row.getLastError());
-        if (row.getEventStatus() != null
-                && row.getEventStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_DEAD) {
+
+        // 建单状态已经从不可变库存流水拆到独立 Outbox。
+        OutboxState outbox = findOrderOutbox(shard, row.getFlowId(), orderId);
+        if (outbox == null) {
+            dto.setStatus("FAILED");
+            dto.setMessage("库存已扣减但建单事件缺失，请联系客服处理");
+            dto.setLastError("tb_seckill_order_outbox 记录缺失");
+            return dto;
+        }
+        dto.setEventStatus(outbox.getEventStatus());
+        dto.setLastError(outbox.getLastError());
+        if (outbox.getEventStatus() != null
+                && outbox.getEventStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_DEAD) {
             dto.setStatus("FAILED");
             dto.setMessage("订单创建失败，请联系客服处理");
-        } else if (row.getEventStatus() != null
-                && row.getEventStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISH_FAILED) {
+        } else if (outbox.getEventStatus() != null
+                && outbox.getEventStatus() == SeckillStage3OrderOutboxService.OUTBOX_STATUS_PUBLISH_FAILED) {
             dto.setStatus("CREATING");
             dto.setMessage("库存已扣减，订单消息正在重试发布");
         } else {
@@ -486,19 +495,38 @@ public class SeckillStage3OrderService {
                                                     long userId,
                                                     long voucherId,
                                                     int bucketNo) {
+        // Redis ID 在进入数据库事务前生成，避免把外部网络调用放进事务。
+        long flowId = redisIdWorker.nextId("stock_flow");
         //开启当前分片的事务
         return shard.getTransactionTemplate().execute(status -> {
-            // 扣减流水既是库存事实凭证，也是后续异步建单的 Outbox 事件。
+            // 1. 不可变库存流水先充当幂等闸门，重复订单不会先争抢库存桶行锁。
             shard.getJdbcTemplate().update(
                     "INSERT INTO tb_seckill_stock_flow " +
-                            "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type, event_status) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, -1, ?, ?)",
-                    redisIdWorker.nextId("stock_flow"), orderId, voucherId, userId,
-                    shard.getShardNo(), bucketNo, FLOW_TYPE_DEDUCT,
+                            "(id, order_id, voucher_id, user_id, shard_no, bucket_no, change_quantity, flow_type) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, -1, ?)",
+                    flowId, orderId, voucherId, userId,
+                    shard.getShardNo(), bucketNo, FLOW_TYPE_DEDUCT
+            );
+
+            // 2. 先写待发布事件。该记录在事务提交前对 Outbox 扫描器不可见。
+            // PolarDB Inventory Hint 要求带 COMMIT_ON_SUCCESS 的扣减必须是事务最后一条 SQL，
+            // 所以不能把 Outbox 插入放到扣减之后。
+            shard.getJdbcTemplate().update(
+                    "INSERT INTO tb_seckill_order_outbox " +
+                            "(flow_id, order_id, user_id, voucher_id, stock_shard_no, bucket_no, " +
+                            "event_status, next_action_time) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                    flowId,
+                    orderId,
+                    userId,
+                    voucherId,
+                    shard.getShardNo(),
+                    bucketNo,
                     SeckillStage3OrderOutboxService.OUTBOX_STATUS_PENDING
             );
 
-            // 执行库存扣减 SQL
+            // 3. 条件扣减是事务最后一条 SQL：成功时 COMMIT_ON_SUCCESS 原子提交流水、
+            // Outbox 和库存；库存不足或语句失败时 ROLLBACK_ON_FAIL 回滚整个事务。
             StockDeductResult stock = shard.getJdbcTemplate().execute((ConnectionCallback<StockDeductResult>) connection -> {
                 try (PreparedStatement ps = connection.prepareStatement(DEDUCT_BUCKET_SQL)) {
                     ps.setLong(1, voucherId);
@@ -640,7 +668,7 @@ public class SeckillStage3OrderService {
         try {
             // 只要能查询到该流水，就说明“流水插入 + 库存扣减”已经作为一个事务共同提交。
             FlowRow row = shard.getJdbcTemplate().queryForObject(
-                    "SELECT id, order_id, shard_no, bucket_no, event_status, last_error " +
+                    "SELECT id, order_id, shard_no, bucket_no " +
                             "FROM tb_seckill_stock_flow " +
                             "WHERE order_id = ? AND flow_type = ?",
                     (rs, rowNum) -> {
@@ -649,8 +677,6 @@ public class SeckillStage3OrderService {
                         result.setOrderId(rs.getLong("order_id"));
                         result.setShardNo(rs.getInt("shard_no"));
                         result.setBucketNo(rs.getInt("bucket_no"));
-                        result.setEventStatus(rs.getInt("event_status"));
-                        result.setLastError(rs.getString("last_error"));
                         return result;
                     },
                     orderId,
@@ -669,6 +695,26 @@ public class SeckillStage3OrderService {
     private FlowRow findDeductFlow(SeckillShardDataSourceManager.ShardAccess shard, long orderId) {
         FlowLookup lookup = lookupDeductFlow(shard, orderId);
         return lookup.isFound() ? lookup.getRow() : null;
+    }
+
+    private OutboxState findOrderOutbox(SeckillShardDataSourceManager.ShardAccess shard,
+                                        long flowId, long orderId) {
+        try {
+            return shard.getJdbcTemplate().queryForObject(
+                    "SELECT event_status, last_error FROM tb_seckill_order_outbox " +
+                            "WHERE flow_id = ? AND order_id = ?",
+                    (rs, rowNum) -> {
+                        OutboxState state = new OutboxState();
+                        state.setEventStatus(rs.getInt("event_status"));
+                        state.setLastError(rs.getString("last_error"));
+                        return state;
+                    },
+                    flowId,
+                    orderId
+            );
+        } catch (EmptyResultDataAccessException e) {
+            return null;
+        }
     }
 
     private void markSnapshotDeductedQuietly(long orderId) {
@@ -828,6 +874,10 @@ public class SeckillStage3OrderService {
         private Long orderId;
         private Integer shardNo;
         private Integer bucketNo;
+    }
+
+    @Data
+    private static class OutboxState {
         private Integer eventStatus;
         private String lastError;
     }
