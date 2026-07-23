@@ -6,11 +6,14 @@ import com.xydp.utils.MQConstants;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.annotation.Resource;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,14 +26,29 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 阶段三独立建单 Outbox sender。
- *
- * P1：Outbox只负责把数据库事件可靠投递到RabbitMQ，不再介入已发布消息的消费重试。
- * P2：扫描与发送解耦，使用有界队列、并行Confirm worker、独立小连接池和分片扫描租约。
+ * 阶段三独立建单 Outbox sender
  */
 @Slf4j
 @Service
 public class SeckillStage3OrderOutboxService {
+
+    /**
+     * PolarDB Returning 在批量 UPDATE 认领消息的同时直接返回被更新的行，
+     * 避免传统 MySQL 方案再按 event_lease_token 执行一次 SELECT。
+     */
+    static final String CLAIM_BATCH_RETURNING_SQL =
+            "CALL DBMS_TRANS.RETURNING(" +
+                    "'flow_id, order_id, user_id, voucher_id, stock_shard_no, bucket_no, publish_retry_count', " +
+                    "CONCAT(" +
+                    "'UPDATE tb_seckill_order_outbox SET event_status = ', ?, " +
+                    "', last_publish_error = NULL, last_error = NULL, event_lease_token = ', QUOTE(?), " +
+                    "', next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ', ?, " +
+                    "' SECOND), publish_retry_count = publish_retry_count + 1, update_time = CURRENT_TIMESTAMP ', " +
+                    "'WHERE publish_retry_count < ', ?, " +
+                    "' AND event_status = ', ?, " +
+                    "' AND next_action_time <= CURRENT_TIMESTAMP ', " +
+                    "'ORDER BY next_action_time, flow_id LIMIT ', ?" +
+                    "))";
 
     /** 事件已经和库存扣减一起提交，等待发布到 RabbitMQ。 */
     public static final int OUTBOX_STATUS_PENDING = 0;
@@ -202,7 +220,7 @@ public class SeckillStage3OrderOutboxService {
     }
     /**
      * 从一个数据库分片中按配额批量抢占“发送失败、发送超时、新待发送”三类事件。
-     * 每类事件只执行一次 UPDATE 和一次按租约令牌回查，避免逐条自动提交抢占。
+     * 每类事件通过 PolarDB Returning 一次完成批量 UPDATE 和被认领行返回。
      */
     private int drainShard(SeckillOutboxDataSourceManager.OutboxShardAccess shard) {
         //获取当前分片的数据库操作对象
@@ -251,7 +269,8 @@ public class SeckillStage3OrderOutboxService {
     }
 
     /**
-     * 使用一个批次租约令牌原子更新最多 limit 条事件，再按令牌读取本次真正抢到的记录。
+     * 使用一个批次租约令牌原子更新最多 limit 条事件，并由 PolarDB Returning 直接返回被更新的行。
+     * token 不再用于二次回查，但仍作为 fencing token 防止超时旧 sender 覆盖新 sender 的状态。
      * 批次 UPDATE 是一个短自动提交事务；进程宕机时记录会在 next_action_time 到期后被回收。
      */
     List<OutboxRow> claimBatch(JdbcTemplate jdbcTemplate, ClaimType type, int limit,
@@ -259,73 +278,57 @@ public class SeckillStage3OrderOutboxService {
         if (limit <= 0) {
             return java.util.Collections.emptyList();
         }
-        String eligibility;
-        String orderBy;
-        List<Object> eligibilityArgs = new ArrayList<>();
+        int expectedStatus;
         switch (type) {
             case PUBLISH_FAILED:
-                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
-                orderBy = "ORDER BY next_action_time, flow_id";
-                eligibilityArgs.add(OUTBOX_STATUS_PUBLISH_FAILED);
+                expectedStatus = OUTBOX_STATUS_PUBLISH_FAILED;
                 break;
             case EXPIRED_SENDING:
-                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
-                orderBy = "ORDER BY next_action_time, flow_id";
-                eligibilityArgs.add(OUTBOX_STATUS_SENDING);
+                expectedStatus = OUTBOX_STATUS_SENDING;
                 break;
             case PENDING:
-                eligibility = "event_status = ? AND next_action_time <= CURRENT_TIMESTAMP";
-                orderBy = "ORDER BY next_action_time, flow_id";
-                eligibilityArgs.add(OUTBOX_STATUS_PENDING);
+                expectedStatus = OUTBOX_STATUS_PENDING;
                 break;
             default:
                 throw new IllegalArgumentException("未知Outbox批量抢占类型: " + type);
         }
 
         String leaseToken = UUID.randomUUID().toString();
-        List<Object> updateArgs = new ArrayList<>();
-        updateArgs.add(OUTBOX_STATUS_SENDING);
-        updateArgs.add(leaseToken);
-        updateArgs.add(timeoutSeconds);
-        updateArgs.add(maxRetryTimes);
-        updateArgs.addAll(eligibilityArgs);
-        updateArgs.add(limit);
+        return jdbcTemplate.execute((ConnectionCallback<List<OutboxRow>>) connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(CLAIM_BATCH_RETURNING_SQL)) {
+                statement.setInt(1, OUTBOX_STATUS_SENDING);
+                statement.setString(2, leaseToken);
+                statement.setInt(3, timeoutSeconds);
+                statement.setInt(4, maxRetryTimes);
+                statement.setInt(5, expectedStatus);
+                statement.setInt(6, limit);
 
-        int updated = jdbcTemplate.update(
-                "UPDATE tb_seckill_order_outbox SET event_status = ?, " +
-                        "last_publish_error = NULL, last_error = NULL, event_lease_token = ?, " +
-                        "next_action_time = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), " +
-                        "publish_retry_count = publish_retry_count + 1, update_time = CURRENT_TIMESTAMP " +
-                        "WHERE publish_retry_count < ? AND " + eligibility + " " + orderBy + " LIMIT ?",
-                updateArgs.toArray()
-        );
-        if (updated == 0) {
-            return java.util.Collections.emptyList();
-        }
-
-        List<OutboxRow> rows = jdbcTemplate.query(
-                "SELECT flow_id, order_id, user_id, voucher_id, stock_shard_no, bucket_no, " +
-                        "publish_retry_count FROM tb_seckill_order_outbox " +
-                        "WHERE event_status = ? AND event_lease_token = ? ORDER BY flow_id",
-                new Object[]{OUTBOX_STATUS_SENDING, leaseToken},
-                (rs, rowNum) -> {
-                    OutboxRow row = new OutboxRow();
-                    row.setFlowId(rs.getLong("flow_id"));
-                    row.setOrderId(rs.getLong("order_id"));
-                    row.setUserId(rs.getLong("user_id"));
-                    row.setVoucherId(rs.getLong("voucher_id"));
-                    row.setStockShardNo(rs.getInt("stock_shard_no"));
-                    row.setBucketNo(rs.getInt("bucket_no"));
-                    row.setPublishRetryCount(rs.getInt("publish_retry_count"));
-                    row.setLeaseToken(leaseToken);
-                    return row;
+                boolean hasResult = statement.execute();
+                while (!hasResult && statement.getUpdateCount() != -1) {
+                    hasResult = statement.getMoreResults();
                 }
-        );
-        if (rows.size() != updated) {
-            log.warn("Outbox批量抢占回查数量不一致，type={}, token={}, updated={}, selected={}",
-                    type, leaseToken, updated, rows.size());
-        }
-        return rows;
+                if (!hasResult) {
+                    return java.util.Collections.emptyList();
+                }
+
+                List<OutboxRow> rows = new ArrayList<>(limit);
+                try (ResultSet rs = statement.getResultSet()) {
+                    while (rs.next()) {
+                        OutboxRow row = new OutboxRow();
+                        row.setFlowId(rs.getLong("flow_id"));
+                        row.setOrderId(rs.getLong("order_id"));
+                        row.setUserId(rs.getLong("user_id"));
+                        row.setVoucherId(rs.getLong("voucher_id"));
+                        row.setStockShardNo(rs.getInt("stock_shard_no"));
+                        row.setBucketNo(rs.getInt("bucket_no"));
+                        row.setPublishRetryCount(rs.getInt("publish_retry_count"));
+                        row.setLeaseToken(leaseToken);
+                        rows.add(row);
+                    }
+                }
+                return rows;
+            }
+        });
     }
 /**
  * 这个方法完成两件事：把这批 Outbox 消息发送到 RabbitMQ；根据 RabbitMQ 的 Confirm 结果更新数据库中的消息状态。

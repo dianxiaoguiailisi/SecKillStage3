@@ -3,18 +3,23 @@ package com.xydp.service;
 import com.xydp.config.SeckillShardingProperties;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.util.Collections;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -45,14 +50,34 @@ class SeckillStage3OrderOutboxServiceTest {
     }
 
     @Test
-    void claimBatchUsesOneUpdateAndTheSameLeaseTokenForReadBack() {
+    void claimBatchUsesPolarDbReturningAndKeepsLeaseTokenForFencing() throws Exception {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
-        when(jdbcTemplate.update(anyString(), any(), any(), any(), any(), any(), any())).thenReturn(3);
-        when(jdbcTemplate.query(anyString(), any(Object[].class), any(RowMapper.class)))
-                .thenReturn(Collections.nCopies(3, new SeckillStage3OrderOutboxService.OutboxRow()));
+        Connection connection = mock(Connection.class);
+        PreparedStatement statement = mock(PreparedStatement.class);
+        ResultSet resultSet = mock(ResultSet.class);
+
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(resultSet);
+        when(resultSet.next()).thenReturn(true, true, false);
+        when(resultSet.getLong("flow_id")).thenReturn(101L, 102L);
+        when(resultSet.getLong("order_id")).thenReturn(201L, 202L);
+        when(resultSet.getLong("user_id")).thenReturn(301L, 302L);
+        when(resultSet.getLong("voucher_id")).thenReturn(401L, 402L);
+        when(resultSet.getInt("stock_shard_no")).thenReturn(0, 1);
+        when(resultSet.getInt("bucket_no")).thenReturn(10, 20);
+        when(resultSet.getInt("publish_retry_count")).thenReturn(1, 2);
+        when(jdbcTemplate.execute(
+                org.mockito.ArgumentMatchers
+                        .<ConnectionCallback<List<SeckillStage3OrderOutboxService.OutboxRow>>>any()
+        )).thenAnswer(invocation -> {
+            ConnectionCallback<List<SeckillStage3OrderOutboxService.OutboxRow>> callback =
+                    invocation.getArgument(0);
+            return callback.doInConnection(connection);
+        });
 
         SeckillStage3OrderOutboxService service = service();
-        service.claimBatch(
+        List<SeckillStage3OrderOutboxService.OutboxRow> rows = service.claimBatch(
                 jdbcTemplate,
                 SeckillStage3OrderOutboxService.ClaimType.PENDING,
                 64,
@@ -60,21 +85,26 @@ class SeckillStage3OrderOutboxServiceTest {
                 100
         );
 
-        ArgumentCaptor<String> updateSql = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<String> updateLeaseToken = ArgumentCaptor.forClass(String.class);
-        verify(jdbcTemplate, times(1)).update(
-                updateSql.capture(), any(), updateLeaseToken.capture(), any(), any(), any(), any());
-        assertTrue(updateSql.getValue().contains("UPDATE tb_seckill_order_outbox"));
-        assertTrue(updateSql.getValue().contains("ORDER BY next_action_time, flow_id LIMIT ?"));
-        assertTrue(updateSql.getValue().contains("event_lease_token = ?"));
+        assertEquals(2, rows.size());
+        assertEquals(101L, rows.get(0).getFlowId());
+        assertEquals(102L, rows.get(1).getFlowId());
+        assertNotNull(rows.get(0).getLeaseToken());
+        assertEquals(rows.get(0).getLeaseToken(), rows.get(1).getLeaseToken());
 
-        ArgumentCaptor<String> querySql = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Object[]> queryArgs = ArgumentCaptor.forClass(Object[].class);
-        verify(jdbcTemplate, times(1)).query(
-                querySql.capture(), queryArgs.capture(), any(RowMapper.class));
-        assertTrue(querySql.getValue().contains("FROM tb_seckill_order_outbox"));
-        assertTrue(querySql.getValue().contains("event_lease_token = ?"));
-        assertTrue(updateLeaseToken.getValue().equals(queryArgs.getValue()[1]));
+        ArgumentCaptor<String> returningSql = ArgumentCaptor.forClass(String.class);
+        verify(connection).prepareStatement(returningSql.capture());
+        assertTrue(returningSql.getValue().contains("CALL DBMS_TRANS.RETURNING"));
+        assertTrue(returningSql.getValue().contains("UPDATE tb_seckill_order_outbox"));
+        assertTrue(returningSql.getValue().contains("ORDER BY next_action_time, flow_id LIMIT"));
+
+        ArgumentCaptor<String> leaseToken = ArgumentCaptor.forClass(String.class);
+        verify(statement).setInt(1, SeckillStage3OrderOutboxService.OUTBOX_STATUS_SENDING);
+        verify(statement).setString(eq(2), leaseToken.capture());
+        verify(statement).setInt(3, 10);
+        verify(statement).setInt(4, 100);
+        verify(statement).setInt(5, SeckillStage3OrderOutboxService.OUTBOX_STATUS_PENDING);
+        verify(statement).setInt(6, 64);
+        assertEquals(leaseToken.getValue(), rows.get(0).getLeaseToken());
     }
 
     private SeckillStage3OrderOutboxService.OutboxRow row(String leaseToken) {

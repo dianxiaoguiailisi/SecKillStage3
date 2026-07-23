@@ -140,8 +140,7 @@ CREATE TABLE IF NOT EXISTS `tb_seckill_order_outbox` (
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`flow_id`) USING BTREE,
   UNIQUE KEY `uk_order_id` (`order_id`) USING BTREE,
-  KEY `idx_status_action` (`event_status`, `next_action_time`, `flow_id`) USING BTREE,
-  KEY `idx_lease_token` (`event_lease_token`, `flow_id`) USING BTREE
+  KEY `idx_status_action` (`event_status`, `next_action_time`, `flow_id`) USING BTREE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_general_ci COMMENT = '阶段三异步建单Outbox状态表' ROW_FORMAT = Compact;
 
 CREATE TABLE IF NOT EXISTS `tb_seckill_outbox_worker_lease` (
